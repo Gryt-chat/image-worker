@@ -42,8 +42,8 @@ RUN cd "SVT-AV1-v${SVTAV1_VERSION}" \
       -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/opt/svtav1 -DCMAKE_INSTALL_LIBDIR=lib \
  && cmake --build build && cmake --install build
 
-# Everything off, then the two demuxers, the video and audio decoders, PNG, AV1 and AAC out,
-# MP4 for the video, the filters a transcode needs, and the fd and pipe protocols.
+# Everything off, then the two demuxers, the video and audio decoders, PNG, AV1 and AAC out, MP4 for the video,
+# null and its encoders for the probe, the filters a transcode needs, and the fd and pipe protocols.
 RUN cd "ffmpeg-${FFMPEG_VERSION}" \
  && PKG_CONFIG_PATH=/opt/dav1d/lib/pkgconfig:/opt/svtav1/lib/pkgconfig ./configure \
       --enable-pic --pkg-config-flags=--static --extra-ldexeflags=-static-pie \
@@ -56,9 +56,10 @@ RUN cd "ffmpeg-${FFMPEG_VERSION}" \
       --enable-demuxer=mov,matroska \
       --enable-decoder=h264,hevc,vp8,vp9,libdav1d,aac,mp3,mp3float,opus,vorbis,flac,pcm_s16le,pcm_f32le \
       --enable-parser=h264,hevc,vp8,vp9,av1,aac,mpegaudio,opus,vorbis,flac \
-      --enable-encoder=png,libsvtav1,aac --enable-muxer=image2pipe,mp4 \
+      --enable-encoder=png,libsvtav1,aac,wrapped_avframe,pcm_s16le --enable-muxer=image2pipe,mp4,null \
       --enable-filter=scale,fps,crop,setsar,format,aresample,aformat,anull \
  && make -j"$(nproc)" ffmpeg \
+ && ./ffmpeg -hide_banner -h muxer=null | grep -q "^Muxer null" \
  && mkdir /out && strip -o /out/ffmpeg ffmpeg
 
 FROM --platform=$TARGETPLATFORM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS ffjail
