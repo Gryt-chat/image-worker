@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -36,6 +37,9 @@
 
 #ifndef SYS_clone3
 #define SYS_clone3 435
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
 #endif
 
 #define MAX_REQUEST 16384
@@ -77,9 +81,25 @@ static struct sockaddr_un socket_address(const char *path) {
 #define DENY(nr, err) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
                       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (err))
 
+/* Signals only to the decoder itself. pid_t is 32 bits and the kernel drops the high half,
+   so the low word of args[0] (these ABIs are little-endian) is the whole target. */
+#define SELF_ONLY(nr, self) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 4), \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])), \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (self), 1, 0), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+
+/* Refuses two commands of nr, read from args[1]. */
+#define DENY_CMD(nr, a, b) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 5), \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])), \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (a), 2, 0), \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (b), 1, 0), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+
 /* No sockets, no reaching into another process, and threads but no new processes.
    clone3 answers ENOSYS so libc falls back to clone, whose flags a filter can read. */
-static int lock_down(void) {
+static int lock_down(uint32_t self) {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NATIVE_ARCH, 1, 0),
@@ -96,6 +116,15 @@ static int lock_down(void) {
         DENY(SYS_ptrace, EPERM),
         DENY(SYS_process_vm_readv, EPERM),
         DENY(SYS_process_vm_writev, EPERM),
+        SELF_ONLY(SYS_kill, self),
+        SELF_ONLY(SYS_tkill, self),
+        SELF_ONLY(SYS_tgkill, self),
+        SELF_ONLY(SYS_rt_sigqueueinfo, self),
+        SELF_ONLY(SYS_rt_tgsigqueueinfo, self),
+        DENY(SYS_pidfd_send_signal, EPERM),
+        /* An fd's owner gets SIGIO and SIGURG, and the jail's own processes share our uid. */
+        DENY_CMD(SYS_fcntl, F_SETOWN, F_SETOWN_EX),
+        DENY_CMD(SYS_ioctl, FIOSETOWN, SIOCSPGRP),
         DENY(SYS_clone3, ENOSYS),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 3),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
@@ -131,7 +160,7 @@ static void exec_decoder(const char *decoder, const int fds[NFDS], const struct 
     set_limit(RLIMIT_FSIZE, 0);
     set_limit(RLIMIT_NOFILE, 64);
     set_limit(RLIMIT_CORE, 0);
-    if (lock_down() != 0) give_up("seccomp");
+    if (lock_down((uint32_t)getpid()) != 0) give_up("seccomp");
 
     char *envp[] = {NULL};
     /* By path inside the chroot: an fd opened outside it fails to exec with ENOENT on

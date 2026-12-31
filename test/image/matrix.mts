@@ -195,6 +195,8 @@ async function isolation() {
     "own_env", "capabilities", "read_worker_environ", "read_own_environ", "read_database", "list_storage",
     "read_app", "read_passwd", "list_root", "escape_chroot", "create_file", "socket_inet", "socket_unix",
     "socketpair", "signal_worker", "ptrace_worker", "read_worker_memory", "fork", "write_input",
+    "signal_jail", "signal_group", "signal_everyone", "tkill_jail", "tgkill_jail", "sigqueue_jail",
+    "pidfd_signal_jail", "setown_jail", "fiosetown_jail",
   ];
   for (const name of blocked) {
     await check(`in the jail, ${name} fails`, async () => {
@@ -205,6 +207,11 @@ async function isolation() {
   }
   await check("in the jail, the probe still reads its input and writes its output", async () => {
     assert.equal(inside.read_input.yes, true);
+  });
+  await check("in the jail, the probe can still signal itself and raise SIGABRT", async () => {
+    assert.equal(inside.signal_self?.yes, true, inside.signal_self?.detail);
+    assert.equal(inside.tgkill_self?.yes, true, inside.tgkill_self?.detail);
+    assert.equal(inside.raise_abort?.yes, true);
   });
   await check("in the jail, the probe is gryt-ff with no groups, no new privileges and the memory cap", async () => {
     assert.equal(inside.uid.detail, "1002");
