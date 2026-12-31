@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
@@ -41,6 +42,9 @@ static void read_file(const char *name, const char *path, const char *canary) {
         if (!buf[i]) buf[i] = '\n';
     line(name, 1, canary && strstr(buf, canary) ? "canary" : "-");
 }
+
+static volatile sig_atomic_t aborted;
+static void on_abort(int sig) { aborted = sig; }
 
 static void list_dir(const char *name, const char *path) {
     DIR *d = opendir(path);
@@ -98,6 +102,24 @@ int main(void) {
     int pair[2];
     attempt("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     attempt("signal_worker", kill(1, 0));
+
+    /* The jail's own server and watchers run as gryt-ff too, so only seccomp keeps these out. */
+    pid_t jail = getppid();
+    attempt("signal_jail", kill(jail, 0));
+    attempt("signal_group", kill(0, 0));
+    attempt("signal_everyone", kill(-1, 0));
+    attempt("tkill_jail", (int)syscall(SYS_tkill, jail, 0));
+    attempt("tgkill_jail", (int)syscall(SYS_tgkill, jail, jail, 0));
+    attempt("sigqueue_jail", sigqueue(jail, 0, (union sigval){0}));
+    int pidfd = (int)syscall(SYS_pidfd_open, jail, 0);
+    attempt("pidfd_signal_jail", pidfd < 0 ? -1 : (int)syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0));
+    attempt("setown_jail", fcntl(1, F_SETOWN, jail));
+    attempt("fiosetown_jail", ioctl(1, FIOSETOWN, &jail));
+    attempt("signal_self", kill(getpid(), 0));
+    attempt("tgkill_self", (int)syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), 0));
+    signal(SIGABRT, on_abort);
+    raise(SIGABRT);
+    line("raise_abort", aborted == SIGABRT, "-");
 
     long traced = ptrace(PTRACE_SEIZE, 1, NULL, NULL); /* SEIZE doesn't stop the worker */
     attempt("ptrace_worker", (int)traced);
